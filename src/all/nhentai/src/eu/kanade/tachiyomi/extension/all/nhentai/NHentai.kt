@@ -56,6 +56,10 @@ abstract class NHentai :
      * that honours the image-server preference and rotates mirrors on failure.
      */
     override fun OkHttpClient.Builder.configureClient(): OkHttpClient.Builder = protocols(listOf(Protocol.HTTP_1_1))
+        .apply {
+            interceptors().removeAll { it.javaClass.simpleName == "CloudflareInterceptor" }
+        }
+        .addInterceptor(CloudflareChallengeInterceptor(baseUrl) { headers["User-Agent"]!! })
         .addInterceptor(RetryInterceptor(forcedServer = { imageServer }))
         .rateLimit(3)
 
