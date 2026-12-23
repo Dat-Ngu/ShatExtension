@@ -7,37 +7,41 @@ import android.webkit.CookieManager
 import androidx.preference.CheckBoxPreference
 import androidx.preference.EditTextPreference
 import androidx.preference.PreferenceScreen
-import eu.kanade.tachiyomi.network.GET
-import eu.kanade.tachiyomi.network.asObservableSuccess
 import eu.kanade.tachiyomi.source.ConfigurableSource
 import eu.kanade.tachiyomi.source.model.Filter
 import eu.kanade.tachiyomi.source.model.Filter.CheckBox
 import eu.kanade.tachiyomi.source.model.Filter.Select
 import eu.kanade.tachiyomi.source.model.Filter.Text
 import eu.kanade.tachiyomi.source.model.FilterList
-import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.UpdateStrategy
-import eu.kanade.tachiyomi.source.online.HttpSource
-import eu.kanade.tachiyomi.util.asJsoup
+import keiyoushi.annotation.Source
+import keiyoushi.network.call
+import keiyoushi.source.KeiSource
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.SMangaUpdate
+import keiyoushi.source.model.UpdateStrategy
+import keiyoushi.utils.asJsoup
 import keiyoushi.utils.getPreferencesLazy
+import kotlinx.serialization.json.JsonElement
 import okhttp3.CacheControl
 import okhttp3.CookieJar
 import okhttp3.Headers
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.OkHttpClient
 import okhttp3.Request
-import okhttp3.Response
-import org.jsoup.nodes.Element
-import rx.Observable
+import org.jsoup.nodes.Document
 import java.net.URLEncoder
 
-abstract class EHentai(
-    override val lang: String,
-    private val ehLang: String,
-) : ConfigurableSource, HttpSource() {
+@Source
+abstract class EHentai :
+    KeiSource(),
+    ConfigurableSource {
 
-    override val name = "E-Hentai"
+    private val ehLang: String
+        get() = EH_LANG_BY_LANG[lang] ?: lang
 
     private val preferences: SharedPreferences by getPreferencesLazy()
 
@@ -58,17 +62,32 @@ abstract class EHentai(
 
     private var lastMangaId = ""
 
-    // true if lang is a "natural human language"
     private fun isLangNatural(): Boolean = lang !in listOf("none", "other")
 
-    private fun genericMangaParse(response: Response): MangasPage {
-        val doc = response.asJsoup()
-        val mangaElements = doc.select("table.itg td.glname")
+    /**
+     * Installs the no-cookies jar and the interceptor that sends the configured E-Hentai cookies
+     * on every request, matching the legacy login behaviour.
+     */
+    override fun OkHttpClient.Builder.configureClient(): OkHttpClient.Builder = apply {
+        cookieJar(CookieJar.NO_COOKIES)
+        addInterceptor { chain ->
+            val newReq = chain
+                .request()
+                .newBuilder()
+                .removeHeader("Cookie")
+                .addHeader("Cookie", cookiesHeader)
+                .build()
+            chain.proceed(newReq)
+        }
+    }
+
+    override fun Headers.Builder.configureHeaders(): Headers.Builder = add("Cookie", cookiesHeader)
+
+    private fun parseListing(document: Document): MangasPage {
+        val mangaElements = document.select("table.itg td.glname")
             .let { elements ->
                 if (isLangNatural() && getEnforceLanguagePref()) {
                     elements.filter { element ->
-                        // only accept elements with a language tag matching ehLang or without a language tag
-                        // could make this stricter and not accept elements without a language tag, possibly add a sharedpreference for it
                         element.select("div[title^=language]").firstOrNull()?.let { it.text() == ehLang } ?: true
                     }
                 } else {
@@ -78,97 +97,54 @@ abstract class EHentai(
         val parsedMangas: MutableList<SManga> = mutableListOf()
         for (i in mangaElements.indices) {
             val manga = mangaElements[i].let {
-                SManga.create().apply {
-                    // Get title
-                    it.selectFirst("a")?.apply {
-                        title = this.select(".glink").text()
-                        url = ExGalleryMetadata.normalizeUrl(attr("href"))
-                        if (i == mangaElements.lastIndex) {
-                            lastMangaId = ExGalleryMetadata.galleryId(attr("href"))
-                        }
-                    }
-                    // Get image
-                    it.parent()?.select(".glthumb img")?.first().apply {
-                        thumbnail_url = this?.attr("data-src")?.nullIfBlank()
-                            ?: this?.attr("src")
-                    }
+                val anchor = it.selectFirst("a")
+                if (i == mangaElements.lastIndex) {
+                    anchor?.attr("href")?.let { href -> lastMangaId = ExGalleryMetadata.galleryId(href) }
                 }
+                val thumbnail = it.parent()?.select(".glthumb img")?.first()
+                SManga(
+                    url = anchor?.attr("href")?.let(ExGalleryMetadata::normalizeUrl).orEmpty(),
+                    title = anchor?.select(".glink")?.text().orEmpty(),
+                    thumbnailUrl = thumbnail?.attr("data-src")?.nullIfBlank() ?: thumbnail?.attr("src"),
+                )
             }
             parsedMangas.add(manga)
         }
 
-        // Add to page if required
-        val hasNextPage = doc.select("a#unext[href]").hasText()
+        val hasNextPage = document.select("a#unext[href]").hasText()
 
         return MangasPage(parsedMangas, hasNextPage)
     }
 
-    override fun fetchChapterList(manga: SManga): Observable<List<SChapter>> = Observable.just(
-        listOf(
-            SChapter.create().apply {
-                url = manga.url
-                name = "Chapter"
-                chapter_number = 1f
-            },
-        ),
-    )
-
-    override fun fetchPageList(chapter: SChapter) = fetchChapterPage(chapter, "$baseUrl/${chapter.url}").map {
-        it.mapIndexed { i, s ->
-            Page(i, s)
+    override suspend fun getPopularMangaList(page: Int): MangasPage {
+        val request = if (isLangNatural()) {
+            exGet("$baseUrl/?f_search=${languageTag()}&f_srdd=5&f_sr=on", page)
+        } else {
+            exGet(baseUrl, page)
         }
-    }!!
+        return parseListing(client.call(request).asJsoup())
+    }
 
-    /**
-     * Recursively fetch chapter pages
-     */
-    private fun fetchChapterPage(
-        chapter: SChapter,
-        np: String,
-        pastUrls: List<String> = emptyList(),
-    ): Observable<List<String>> {
-        val urls = ArrayList(pastUrls)
-        return chapterPageCall(np).flatMap {
-            val jsoup = it.asJsoup()
-            urls += parseChapterPage(jsoup)
-            nextPageUrl(jsoup)?.let { string ->
-                fetchChapterPage(chapter, string, urls)
-            } ?: Observable.just(urls)
+    override suspend fun getLatestMangaList(page: Int): MangasPage = parseListing(client.call(exGet(baseUrl, page)).asJsoup())
+
+    override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
+        if (query.startsWith(PREFIX_ID_SEARCH)) {
+            val id = query.removePrefix(PREFIX_ID_SEARCH)
+            val response = client.call(exGet("$baseUrl/g/$id"))
+            val details = parseDetails(response.asJsoup(), response.request.url.encodedPath)
+            details.url = "/g/$id/"
+            return MangasPage(listOf(details), false)
         }
-    }
 
-    private fun parseChapterPage(response: Element) = with(response) {
-        select("#gdt a").map {
-            it.attr("href")
-        }
-    }
-
-    private fun chapterPageCall(np: String) = client.newCall(chapterPageRequest(np)).asObservableSuccess()
-    private fun chapterPageRequest(np: String) = exGet(np, null, headers)
-
-    private fun nextPageUrl(element: Element) = element.select("a[onclick=return false]").last()?.let {
-        if (it.text() == ">") it.attr("href") else null
-    }
-
-    private fun languageTag(enforceLanguageFilter: Boolean = false): String {
-        return if (enforceLanguageFilter || getEnforceLanguagePref()) "language:$ehLang" else ""
-    }
-
-    override fun popularMangaRequest(page: Int) = if (isLangNatural()) {
-        exGet("$baseUrl/?f_search=${languageTag()}&f_srdd=5&f_sr=on", page)
-    } else {
-        latestUpdatesRequest(page)
-    }
-
-    override fun searchMangaRequest(page: Int, query: String, filters: FilterList): Request {
-        val enforceLanguageFilter = filters.find { it is EnforceLanguageFilter }?.state == true
+        val activeFilters = if (filters.isEmpty()) buildFilterList() else filters
+        val enforceLanguageFilter = activeFilters.find { it is EnforceLanguageFilter }?.state == true
         val uri = Uri.parse("$baseUrl$QUERY_PREFIX").buildUpon()
         var modifiedQuery = when {
             !isLangNatural() -> query
             query.isBlank() -> languageTag(enforceLanguageFilter)
             else -> languageTag(enforceLanguageFilter).let { if (it.isNotEmpty()) "$query,$it" else query }
         }
-        filters.filterIsInstance<TextFilter>().forEach { filter ->
+        activeFilters.filterIsInstance<TextFilter>().forEach { filter ->
             if (filter.state.isNotEmpty()) {
                 val splitted = filter.state.split(",").filter(String::isNotBlank)
                 if (splitted.size < 2 && filter.type != "tags") {
@@ -186,11 +162,9 @@ abstract class EHentai(
             }
         }
         uri.appendQueryParameter("f_search", modifiedQuery)
-        // when attempting to search with no genres selected, will auto select all genres
-        filters.filterIsInstance<GenreGroup>().firstOrNull()?.state?.let {
-            // variable to to check is any genres are selected
-            val check = it.any { option -> option.state } // or it.any(GenreOption::state)
-            // if no genres are selected by the user set all genres to on
+
+        activeFilters.filterIsInstance<GenreGroup>().firstOrNull()?.state?.let {
+            val check = it.any { option -> option.state }
             if (!check) {
                 for (i in it) {
                     i.state = true
@@ -198,7 +172,7 @@ abstract class EHentai(
             }
         }
 
-        filters.forEach {
+        activeFilters.forEach {
             if (it is UriFilter) it.addToUri(uri)
         }
 
@@ -206,62 +180,59 @@ abstract class EHentai(
             if (page > 1) uri.appendQueryParameter("from", lastMangaId)
         }
 
-        return exGet(uri.toString(), page)
+        return parseListing(client.call(exGet(uri.toString(), page)).asJsoup())
     }
 
-    override fun latestUpdatesRequest(page: Int) = exGet(baseUrl, page)
+    override suspend fun getMangaByUrl(url: HttpUrl): SManga? {
+        val currentHost = baseUrl.toHttpUrl().host
+        if (url.host != currentHost && url.host != "e-hentai.org" && url.host != "exhentai.org") return null
+        val segments = url.pathSegments
+        if (segments.firstOrNull() != "g") return null
+        val id = segments.getOrNull(1)?.takeIf { it.isNotBlank() } ?: return null
+        val token = segments.getOrNull(2)?.takeIf { it.isNotBlank() }
+        val requestUrl = if (token != null) "$baseUrl/g/$id/$token" else "$baseUrl/g/$id"
+        val response = client.call(exGet(requestUrl))
+        val detailUrl = if (token != null) "/g/$id/$token/" else "/g/$id/"
+        return parseDetails(response.asJsoup(), detailUrl)
+    }
 
-    override fun popularMangaParse(response: Response) = genericMangaParse(response)
-    override fun searchMangaParse(response: Response) = genericMangaParse(response)
-    override fun latestUpdatesParse(response: Response) = genericMangaParse(response)
+    private fun languageTag(enforceLanguageFilter: Boolean = false): String = if (enforceLanguageFilter || getEnforceLanguagePref()) "language:$ehLang" else ""
 
     private fun exGet(url: String, page: Int? = null, additionalHeaders: Headers? = null, cache: Boolean = true): Request {
-        // pages no longer exist, if app attempts to go to the first page after a request, do not include the page append
         val pageIndex = if (page == 1) null else page
-        return GET(
-            pageIndex?.let {
-                addParam(url, "next", lastMangaId)
-            } ?: url,
-            additionalHeaders?.let { header ->
-                val headers = headers.newBuilder()
-                header.toMultimap().forEach { (t, u) ->
-                    u.forEach {
-                        headers.add(t, it)
-                    }
+        val target = pageIndex?.let { addParam(url, "next", lastMangaId) } ?: url
+        val mergedHeaders = additionalHeaders?.let { header ->
+            val headersBuilder = headers.newBuilder()
+            header.toMultimap().forEach { (t, u) ->
+                u.forEach {
+                    headersBuilder.add(t, it)
                 }
-                headers.build()
-            } ?: headers,
-
-        ).let {
-            if (!cache) {
-                it.newBuilder().cacheControl(CacheControl.FORCE_NETWORK).build()
-            } else {
-                it
             }
+            headersBuilder.build()
+        } ?: headers
+
+        val builder = Request.Builder().url(target).headers(mergedHeaders)
+        if (!cache) {
+            builder.cacheControl(CacheControl.FORCE_NETWORK)
         }
+        return builder.build()
     }
 
-    /**
-     * Parse gallery page to metadata model
-     */
     @SuppressLint("DefaultLocale")
-    override fun mangaDetailsParse(response: Response) = with(response.asJsoup()) {
-        with(ExGalleryMetadata()) {
-            url = response.request.url.encodedPath
-            title = select("#gn").text().nullIfBlank()?.trim()
+    private fun parseDetails(document: Document, mangaUrl: String): SManga {
+        val metadata = ExGalleryMetadata()
+        with(metadata) {
+            url = mangaUrl
+            title = document.select("#gn").text().nullIfBlank()?.trim()
+            altTitle = document.select("#gj").text().nullIfBlank()?.trim()
 
-            altTitle = select("#gj").text().nullIfBlank()?.trim()
-
-            // Thumbnail is set as background of element in style attribute
-            thumbnailUrl = select("#gd1 div").attr("style").nullIfBlank()?.let {
+            thumbnailUrl = document.select("#gd1 div").attr("style").nullIfBlank()?.let {
                 it.substring(it.indexOf('(') + 1 until it.lastIndexOf(')'))
             }
-            genre = select("#gdc div").text().nullIfBlank()?.trim()?.lowercase()
+            genre = document.select("#gdc div").text().nullIfBlank()?.trim()?.lowercase()
+            uploader = document.select("#gdn").text().nullIfBlank()?.trim()
 
-            uploader = select("#gdn").text().nullIfBlank()?.trim()
-
-            // Parse the table
-            select("#gdd tr").forEach {
+            document.select("#gdd tr").forEach {
                 it.select(".gdt1")
                     .text()
                     .nullIfBlank()
@@ -292,24 +263,22 @@ abstract class EHentai(
                     }
             }
 
-            // Parse ratings
             ignore {
-                averageRating = select("#rating_label")
+                averageRating = document.select("#rating_label")
                     .text()
                     .removePrefix("Average:")
                     .trim()
                     .nullIfBlank()
                     ?.toDouble()
-                ratingCount = select("#rating_count")
+                ratingCount = document.select("#rating_count")
                     .text()
                     .trim()
                     .nullIfBlank()
                     ?.toInt()
             }
 
-            // Parse tags
             tags.clear()
-            select("#taglist tr").forEach {
+            document.select("#taglist tr").forEach {
                 val namespace = it.select(".tc").text().removeSuffix(":")
                 val currentTags = it.select("div").map { element ->
                     Tag(
@@ -319,70 +288,74 @@ abstract class EHentai(
                 }
                 tags[namespace] = currentTags
             }
+        }
 
-            // Copy metadata to manga
-            SManga.create().apply {
-                copyTo(this)
-                update_strategy = UpdateStrategy.ONLY_FETCH_ONCE
+        val manga = SManga(url = mangaUrl, title = metadata.title.orEmpty())
+        metadata.copyTo(manga)
+        manga.updateStrategy = UpdateStrategy.ONLY_FETCH_ONCE
+        return manga
+    }
+
+    override suspend fun getMangaUpdate(
+        manga: SManga,
+        chapters: List<SChapter>,
+        fetchDetails: Boolean,
+        fetchChapters: Boolean,
+    ): SMangaUpdate {
+        val chapter = SChapter(
+            url = manga.url,
+            name = "Chapter",
+            number = 1.0,
+        )
+        if (!fetchDetails) {
+            return SMangaUpdate(manga, listOf(chapter))
+        }
+        val response = client.call(exGet("$baseUrl${manga.url}"))
+        val details = parseDetails(response.asJsoup(), response.request.url.encodedPath)
+        return SMangaUpdate(details, listOf(chapter))
+    }
+
+    override suspend fun getPageList(chapter: SChapter): List<Page> {
+        val urls = mutableListOf<String>()
+        var nextUrl: String? = "$baseUrl/${chapter.url}"
+        while (nextUrl != null) {
+            val document = client.call(exGet(nextUrl, null, headers)).asJsoup()
+            urls += document.select("#gdt a").map {
+                it.attr("href")
+            }
+            nextUrl = document.select("a[onclick=return false]").last()?.let {
+                if (it.text() == ">") it.attr("href") else null
             }
         }
-    }
-
-    private fun searchMangaByIdRequest(id: String) = GET("$baseUrl/g/$id", headers)
-
-    private fun searchMangaByIdParse(response: Response, id: String): MangasPage {
-        val details = mangaDetailsParse(response)
-        details.url = "/g/$id/"
-        return MangasPage(listOf(details), false)
-    }
-
-    override fun fetchSearchManga(page: Int, query: String, filters: FilterList): Observable<MangasPage> {
-        return if (query.startsWith(PREFIX_ID_SEARCH)) {
-            val id = query.removePrefix(PREFIX_ID_SEARCH)
-            client.newCall(searchMangaByIdRequest(id))
-                .asObservableSuccess()
-                .map { response -> searchMangaByIdParse(response, id) }
-        } else {
-            super.fetchSearchManga(page, query, filters)
+        return urls.mapIndexed { i, s ->
+            Page(i, url = s)
         }
     }
 
-    override fun chapterListParse(response: Response) = throw UnsupportedOperationException()
+    override suspend fun getImageUrl(page: Page): String = client.call(exGet(page.url)).asJsoup().select("#img").attr("abs:src")
 
-    override fun pageListParse(response: Response) = throw UnsupportedOperationException()
-
-    override fun imageUrlParse(response: Response): String = response.asJsoup().select("#img").attr("abs:src")
+    private fun addParam(url: String, param: String, value: String) = Uri.parse(url)
+        .buildUpon()
+        .appendQueryParameter(param, value)
+        .toString()
 
     private val cookiesHeader by lazy {
         val cookies = mutableMapOf<String, String>()
 
-        // Setup settings
         val settings = mutableListOf<String>()
-
-        // Do not show popular right now pane as we can't parse it
         settings += "prn_n"
-
-        // Exclude every other language except the one we have selected
         settings += "xl_" + languageMappings.filter { it.first != ehLang }
             .flatMap { it.second }
             .joinToString("x")
 
         cookies["uconfig"] = buildSettings(settings)
-
-        // Bypass "Offensive For Everyone" content warning
         cookies["nw"] = "1"
-
         cookies["ipb_member_id"] = memberId
-
         cookies["ipb_pass_hash"] = passHash
-
         cookies["igneous"] = igneous
 
         buildCookies(cookies)
     }
-
-    // Headers
-    override fun headersBuilder() = super.headersBuilder().add("Cookie", cookiesHeader)
 
     private fun buildSettings(settings: List<String?>) = settings.filterNotNull().joinToString(separator = "-")
 
@@ -390,27 +363,9 @@ abstract class EHentai(
         "${URLEncoder.encode(it.key, "UTF-8")}=${URLEncoder.encode(it.value, "UTF-8")}"
     }
 
-    @Suppress("SameParameterValue")
-    private fun addParam(url: String, param: String, value: String) = Uri.parse(url)
-        .buildUpon()
-        .appendQueryParameter(param, value)
-        .toString()
+    override fun getFilterList(data: JsonElement?): FilterList = buildFilterList()
 
-    override val client = network.client.newBuilder()
-        .cookieJar(CookieJar.NO_COOKIES)
-        .addInterceptor { chain ->
-            val newReq = chain
-                .request()
-                .newBuilder()
-                .removeHeader("Cookie")
-                .addHeader("Cookie", cookiesHeader)
-                .build()
-
-            chain.proceed(newReq)
-        }.build()
-
-    // Filters
-    override fun getFilterList() = FilterList(
+    private fun buildFilterList() = FilterList(
         EnforceLanguageFilter(getEnforceLanguagePref()),
         Favorites(),
         Watched(),
@@ -426,7 +381,9 @@ abstract class EHentai(
 
     internal open class TextFilter(name: String, val type: String, val specific: String = "") : Filter.Text(name)
 
-    class Watched : CheckBox("Watched List"), UriFilter {
+    class Watched :
+        CheckBox("Watched List"),
+        UriFilter {
         override fun addToUri(builder: Uri.Builder) {
             if (state) {
                 builder.appendPath("watched")
@@ -434,7 +391,9 @@ abstract class EHentai(
         }
     }
 
-    class Favorites : CheckBox("Favorites"), UriFilter {
+    class Favorites :
+        CheckBox("Favorites"),
+        UriFilter {
         override fun addToUri(builder: Uri.Builder) {
             if (state) {
                 builder.appendPath("favorites.php")
@@ -442,29 +401,34 @@ abstract class EHentai(
         }
     }
 
-    class GenreOption(name: String, private val genreId: String) : CheckBox(name, false), UriFilter {
+    class GenreOption(name: String, private val genreId: String) :
+        CheckBox(name, false),
+        UriFilter {
         override fun addToUri(builder: Uri.Builder) {
             builder.appendQueryParameter("f_$genreId", if (state) "1" else "0")
         }
     }
 
-    class GenreGroup : UriGroup<GenreOption>(
-        "Genres",
-        listOf(
-            GenreOption("Dōjinshi", "doujinshi"),
-            GenreOption("Manga", "manga"),
-            GenreOption("Artist CG", "artistcg"),
-            GenreOption("Game CG", "gamecg"),
-            GenreOption("Western", "western"),
-            GenreOption("Non-H", "non-h"),
-            GenreOption("Image Set", "imageset"),
-            GenreOption("Cosplay", "cosplay"),
-            GenreOption("Asian Porn", "asianporn"),
-            GenreOption("Misc", "misc"),
-        ),
-    )
+    class GenreGroup :
+        UriGroup<GenreOption>(
+            "Genres",
+            listOf(
+                GenreOption("Dōjinshi", "doujinshi"),
+                GenreOption("Manga", "manga"),
+                GenreOption("Artist CG", "artistcg"),
+                GenreOption("Game CG", "gamecg"),
+                GenreOption("Western", "western"),
+                GenreOption("Non-H", "non-h"),
+                GenreOption("Image Set", "imageset"),
+                GenreOption("Cosplay", "cosplay"),
+                GenreOption("Asian Porn", "asianporn"),
+                GenreOption("Misc", "misc"),
+            ),
+        )
 
-    class AdvancedOption(name: String, private val param: String, defValue: Boolean = false) : CheckBox(name, defValue), UriFilter {
+    class AdvancedOption(name: String, private val param: String, defValue: Boolean = false) :
+        CheckBox(name, defValue),
+        UriFilter {
         override fun addToUri(builder: Uri.Builder) {
             if (state) {
                 builder.appendQueryParameter(param, "on")
@@ -472,7 +436,9 @@ abstract class EHentai(
         }
     }
 
-    open class PageOption(name: String, private val queryKey: String) : Text(name), UriFilter {
+    open class PageOption(name: String, private val queryKey: String) :
+        Text(name),
+        UriFilter {
         override fun addToUri(builder: Uri.Builder) {
             if (state.isNotBlank()) {
                 if (builder.build().getQueryParameters("f_sp").isEmpty()) {
@@ -507,27 +473,26 @@ abstract class EHentai(
         }
     }
 
-    // Explicit type arg for listOf() to workaround this: KT-16570
-    class AdvancedGroup : UriGroup<Filter<*>>(
-        "Advanced Options",
-        listOf(
-            AdvancedOption("Search Gallery Name", "f_sname", true),
-            AdvancedOption("Search Gallery Tags", "f_stags", true),
-            AdvancedOption("Search Gallery Description", "f_sdesc"),
-            AdvancedOption("Search Torrent Filenames", "f_storr"),
-            AdvancedOption("Only Show Galleries With Torrents", "f_sto"),
-            AdvancedOption("Search Low-Power Tags", "f_sdt1"),
-            AdvancedOption("Search Downvoted Tags", "f_sdt2"),
-            AdvancedOption("Show Expunged Galleries", "f_sh"),
-            RatingOption(),
-            MinPagesOption(),
-            MaxPagesOption(),
-        ),
-    )
+    class AdvancedGroup :
+        UriGroup<Filter<*>>(
+            "Advanced Options",
+            listOf(
+                AdvancedOption("Search Gallery Name", "f_sname", true),
+                AdvancedOption("Search Gallery Tags", "f_stags", true),
+                AdvancedOption("Search Gallery Description", "f_sdesc"),
+                AdvancedOption("Search Torrent Filenames", "f_storr"),
+                AdvancedOption("Only Show Galleries With Torrents", "f_sto"),
+                AdvancedOption("Search Low-Power Tags", "f_sdt1"),
+                AdvancedOption("Search Downvoted Tags", "f_sdt2"),
+                AdvancedOption("Show Expunged Galleries", "f_sh"),
+                RatingOption(),
+                MinPagesOption(),
+                MaxPagesOption(),
+            ),
+        )
 
     private class EnforceLanguageFilter(default: Boolean) : CheckBox("Enforce language", default)
 
-    // map languages to their internal ids
     private val languageMappings = listOf(
         Pair("japanese", listOf("0", "1024", "2048")),
         Pair("english", listOf("1", "1025", "2049")),
@@ -553,7 +518,26 @@ abstract class EHentai(
         const val PREFIX_ID_SEARCH = "id:"
         const val TR_SUFFIX = "TR"
 
-        // Preferences vals
+        private val EH_LANG_BY_LANG = mapOf(
+            "ja" to "japanese",
+            "en" to "english",
+            "zh" to "chinese",
+            "nl" to "dutch",
+            "fr" to "french",
+            "de" to "german",
+            "hu" to "hungarian",
+            "it" to "italian",
+            "ko" to "korean",
+            "pl" to "polish",
+            "pt-BR" to "portuguese",
+            "ru" to "russian",
+            "es" to "spanish",
+            "th" to "thai",
+            "vi" to "vietnamese",
+            "none" to "n/a",
+            "other" to "other",
+        )
+
         private const val ENFORCE_LANGUAGE_PREF_KEY = "ENFORCE_LANGUAGE"
         private const val ENFORCE_LANGUAGE_PREF_TITLE = "Enforce Language"
         private const val ENFORCE_LANGUAGE_PREF_SUMMARY = "If checked, forces browsing of manga matching a language tag"
@@ -579,8 +563,6 @@ abstract class EHentai(
         private const val FORCE_EH_SUMMARY = "Force e-hentai to avoid content on exhentai"
         private const val FORCE_EH_DEFAULT_VALUE = true
     }
-
-    // Preferences
 
     override fun setupPreferenceScreen(screen: PreferenceScreen) {
         val forceEhPref = CheckBoxPreference(screen.context).apply {
@@ -652,19 +634,11 @@ abstract class EHentai(
         return value
     }
 
-    private fun getPassHashPref(): String {
-        return getCookieValue(PASS_HASH_PREF_TITLE, PASS_HASH_PREF_DEFAULT_VALUE, PASS_HASH_PREF_KEY)
-    }
+    private fun getPassHashPref(): String = getCookieValue(PASS_HASH_PREF_TITLE, PASS_HASH_PREF_DEFAULT_VALUE, PASS_HASH_PREF_KEY)
 
-    private fun getMemberIdPref(): String {
-        return getCookieValue(MEMBER_ID_PREF_TITLE, MEMBER_ID_PREF_DEFAULT_VALUE, MEMBER_ID_PREF_KEY)
-    }
+    private fun getMemberIdPref(): String = getCookieValue(MEMBER_ID_PREF_TITLE, MEMBER_ID_PREF_DEFAULT_VALUE, MEMBER_ID_PREF_KEY)
 
-    private fun getIgneousPref(): String {
-        return getCookieValue(IGNEOUS_PREF_TITLE, IGNEOUS_PREF_DEFAULT_VALUE, IGNEOUS_PREF_KEY)
-    }
+    private fun getIgneousPref(): String = getCookieValue(IGNEOUS_PREF_TITLE, IGNEOUS_PREF_DEFAULT_VALUE, IGNEOUS_PREF_KEY)
 
-    private fun getForceEhPref(): Boolean {
-        return preferences.getBoolean(FORCE_EH, FORCE_EH_DEFAULT_VALUE)
-    }
+    private fun getForceEhPref(): Boolean = preferences.getBoolean(FORCE_EH, FORCE_EH_DEFAULT_VALUE)
 }

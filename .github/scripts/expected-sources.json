@@ -1,0 +1,78 @@
+{
+  "eu.kanade.tachiyomi.extension.all.ehentai": {
+    "name": "E-Hentai",
+    "sources": [
+      ["E-Hentai", "ja", 8100626124886895451],
+      ["E-Hentai", "en", 57122881048805941],
+      ["E-Hentai", "zh", 4678440076103929247],
+      ["E-Hentai", "nl", 1876021963378735852],
+      ["E-Hentai", "fr", 3955189842350477641],
+      ["E-Hentai", "de", 4348288691341764259],
+      ["E-Hentai", "hu", 773611868725221145],
+      ["E-Hentai", "it", 5759417018342755550],
+      ["E-Hentai", "ko", 825187715438990384],
+      ["E-Hentai", "pl", 6116711405602166104],
+      ["E-Hentai", "pt-BR", 7151438547982231541],
+      ["E-Hentai", "ru", 2171445159732592630],
+      ["E-Hentai", "es", 3032959619549451093],
+      ["E-Hentai", "th", 5980349886941016589],
+      ["E-Hentai", "vi", 6073266008352078708],
+      ["E-Hentai", "none", 5499077866612745456],
+      ["E-Hentai", "other", 6140480779421365791]
+    ]
+  },
+  "eu.kanade.tachiyomi.extension.all.hitomi": {
+    "name": "Hitomi",
+    "sources": [
+      ["Hitomi", "all", 690123758188633713],
+      ["Hitomi", "en", 8758194323514078879],
+      ["Hitomi", "id", 1151065481637272954],
+      ["Hitomi", "jv", 6508906416202704914],
+      ["Hitomi", "ca", 6511868096744396893],
+      ["Hitomi", "ceb", 4174246577531268343],
+      ["Hitomi", "cs", 6252839110189358321],
+      ["Hitomi", "da", 846229581721942637],
+      ["Hitomi", "de", 3527959698638681794],
+      ["Hitomi", "et", 3137387913459348191],
+      ["Hitomi", "es", 4675241818028365305],
+      ["Hitomi", "eo", 2806629479137588090],
+      ["Hitomi", "fr", 2485667029890093714],
+      ["Hitomi", "it", 6889006204051558344],
+      ["Hitomi", "hi", 1934919967422980093],
+      ["Hitomi", "hu", 5925216506653833737],
+      ["Hitomi", "pl", 721961972020678864],
+      ["Hitomi", "pt", 5342308195627947507],
+      ["Hitomi", "vi", 3818599797217502124],
+      ["Hitomi", "tr", 5379755699214980223],
+      ["Hitomi", "ru", 3909280091773603050],
+      ["Hitomi", "uk", 4074034220834832549],
+      ["Hitomi", "ar", 6776904750010591906],
+      ["Hitomi", "ko", 9053782715781498920],
+      ["Hitomi", "zh", 1859528116737393976],
+      ["Hitomi", "ja", 7152495211541141858]
+    ]
+  },
+  "eu.kanade.tachiyomi.extension.all.nhentai": {
+    "name": "NHentai",
+    "sources": [
+      ["NHentai", "en", 3122156392225024195],
+      ["NHentai", "ja", 4726175775739752699],
+      ["NHentai", "zh", 2203215402871965477],
+      ["NHentai", "all", 7309872737163460316]
+    ]
+  },
+  "eu.kanade.tachiyomi.extension.all.pururin": {
+    "name": "Pururin",
+    "sources": [
+      ["Pururin", "all", 4326152278746463981],
+      ["Pururin", "en", 2221515250486218861],
+      ["Pururin", "ja", 995946880114959182]
+    ]
+  },
+  "eu.kanade.tachiyomi.extension.en.hentai2read": {
+    "name": "Hentai2Read",
+    "sources": [
+      ["Hentai2Read", "en", 8314925449740051373]
+    ]
+  }
+}

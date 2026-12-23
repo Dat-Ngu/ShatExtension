@@ -1,169 +1,163 @@
 package eu.kanade.tachiyomi.extension.en.hentai2read
 
-import eu.kanade.tachiyomi.network.GET
-import eu.kanade.tachiyomi.network.POST
-import eu.kanade.tachiyomi.network.asObservableSuccess
 import eu.kanade.tachiyomi.source.model.Filter
 import eu.kanade.tachiyomi.source.model.FilterList
-import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.util.asJsoup
+import keiyoushi.annotation.Source
+import keiyoushi.network.Fetch
+import keiyoushi.network.get
+import keiyoushi.network.post
+import keiyoushi.source.KeiSource
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.SMangaUpdate
+import keiyoushi.source.model.getUrlWithoutDomain
+import keiyoushi.utils.asJsoup
+import kotlinx.serialization.json.JsonElement
 import okhttp3.FormBody
-import okhttp3.OkHttpClient
-import okhttp3.Request
-import okhttp3.Response
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
-import rx.Observable
-import java.util.Calendar
+import java.time.ZonedDateTime
 import java.util.regex.Pattern
 
-class Hentai2Read : ParsedHttpSource() {
+@Source
+abstract class Hentai2Read : KeiSource() {
 
-    override val name = "Hentai2Read"
-
-    override val baseUrl = "https://hentai2read.com"
-
-    override val lang = "en"
+    private var searchKey: String? = null
+    private var nextSearchPage: String? = null
 
     override val supportsLatest = true
 
-    override val client: OkHttpClient = network.client
+    private fun Element.toSManga(): SManga = SManga(
+        url = getUrlWithoutDomain(select("div.overlay-title a").attr("href")),
+        title = select("div.overlay-title a").text(),
+        thumbnailUrl = select("img").attr("abs:src"),
+    )
 
-    companion object {
-        const val imageBaseUrl = "https://static.hentaicdn.com/hentai"
+    private fun parseMangaList(document: Document): MangasPage = MangasPage(
+        mangas = document.select("div.book-grid-item").map { it.toSManga() },
+        hasNextPage = document.selectFirst("a#js-linkNext") != null,
+    )
 
-        const val PREFIX_ID_SEARCH = "id:"
+    override suspend fun getPopularMangaList(page: Int): MangasPage = parseMangaList(client.get("$baseUrl/hentai-list/all/any/all/most-popular/$page/", Fetch.DOCUMENT).asJsoup())
 
-        val pagesUrlPattern by lazy {
-            Pattern.compile("""'images' : \[\"(.*?)[,]?\"\]""")
+    override suspend fun getLatestMangaList(page: Int): MangasPage = parseMangaList(client.get("$baseUrl/hentai-list/all/any/all/last-updated/$page/", Fetch.DOCUMENT).asJsoup())
+
+    override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
+        if (query.startsWith(PREFIX_ID_SEARCH)) {
+            val id = query.removePrefix(PREFIX_ID_SEARCH)
+            return MangasPage(listOf(fetchById(id)), false)
         }
 
-        lateinit var nextSearchPage: String
+        val activeFilters = if (filters.isEmpty()) buildFilterList() else filters
+        val key = searchStateKey(query, activeFilters)
+        if (page > 1 && key == searchKey) {
+            val next = nextSearchPage
+            if (next != null) {
+                return parseSearch(client.get(next, Fetch.DOCUMENT).asJsoup())
+            }
+        }
+
+        searchKey = key
+        nextSearchPage = null
+        val sortOrder = activeFilters.filterIsInstance<SortOrder>().firstOrNull()?.toUriPart()
+        val form = buildSearchForm(query, activeFilters)
+        var document = client.post("$baseUrl/hentai-list/advanced-search", Fetch.DOCUMENT, form.build()).asJsoup()
+        if (sortOrder != null) {
+            val sortedUrl = document.select("li.dropdown li:contains($sortOrder) a").first()!!.attr("abs:href")
+            document = client.get(sortedUrl, Fetch.DOCUMENT).asJsoup()
+        }
+        return parseSearch(document)
     }
 
-    override fun popularMangaSelector() = "div.book-grid-item"
-
-    override fun latestUpdatesSelector() = popularMangaSelector()
-
-    override fun popularMangaRequest(page: Int) =
-        GET("$baseUrl/hentai-list/all/any/all/most-popular/$page/", headers)
-
-    override fun latestUpdatesRequest(page: Int) =
-        GET("$baseUrl/hentai-list/all/any/all/last-updated/$page/", headers)
-
-    override fun popularMangaFromElement(element: Element): SManga {
-        return SManga.create().apply {
-            thumbnail_url = element.select("img").attr("abs:src")
-            element.select("div.overlay-title a").let {
-                title = it.text()
-                setUrlWithoutDomain(it.attr("href"))
+    private fun searchStateKey(query: String, filters: FilterList): String = buildString {
+        append(query)
+        filters.forEach { filter ->
+            append('|').append(filter.name).append('=')
+            when (filter) {
+                is TagList -> append(filter.state.joinToString(",") { "${it.id}:${it.state}" })
+                else -> append(filter.state)
             }
         }
     }
 
-    override fun latestUpdatesFromElement(element: Element): SManga = popularMangaFromElement(element)
+    private fun buildSearchForm(query: String, filters: FilterList): FormBody.Builder = FormBody.Builder().apply {
+        add("cmd_wpm_wgt_mng_sch_sbm", "Search")
+        add("txt_wpm_wgt_mng_sch_nme", "")
+        add("cmd_wpm_pag_mng_sch_sbm", "")
+        add("txt_wpm_pag_mng_sch_nme", query)
 
-    override fun popularMangaNextPageSelector() = "a#js-linkNext"
-
-    override fun latestUpdatesNextPageSelector() = popularMangaNextPageSelector()
-
-    override fun fetchSearchManga(page: Int, query: String, filters: FilterList): Observable<MangasPage> {
-        return if (query.startsWith(PREFIX_ID_SEARCH)) {
-            val id = query.removePrefix(PREFIX_ID_SEARCH)
-            client.newCall(GET("$baseUrl/$id/", headers)).asObservableSuccess()
-                .map { MangasPage(listOf(mangaDetailsParse(it).apply { url = "/$id/" }), false) }
-        } else {
-            val search = requestSearch(page, query, filters)
-            client.newCall(search.first).asObservableSuccess()
-                .map { parseSearch(it, page, search.second) }
-        }
-    }
-
-    private fun requestSearch(page: Int, query: String, filters: FilterList): Pair<Request, String?> {
-        val searchUrl = "$baseUrl/hentai-list/advanced-search"
-        var sortOrder: String? = null
-
-        return if (page == 1) {
-            val form = FormBody.Builder().apply {
-                add("cmd_wpm_wgt_mng_sch_sbm", "Search")
-                add("txt_wpm_wgt_mng_sch_nme", "")
-                add("cmd_wpm_pag_mng_sch_sbm", "")
-                add("txt_wpm_pag_mng_sch_nme", query)
-
-                for (filter in if (filters.isEmpty()) getFilterList() else filters) {
-                    when (filter) {
-                        is MangaNameSelect -> add("cbo_wpm_pag_mng_sch_nme", filter.state.toString())
-                        is ArtistName -> add("txt_wpm_pag_mng_sch_ats", filter.state)
-                        is ArtistNameSelect -> add("cbo_wpm_pag_mng_sch_ats", filter.state.toString())
-                        is CharacterName -> add("txt_wpm_pag_mng_sch_chr", filter.state)
-                        is CharacterNameSelect -> add("cbo_wpm_pag_mng_sch_chr", filter.state.toString())
-                        is ReleaseYear -> add("txt_wpm_pag_mng_sch_rls_yer", filter.state)
-                        is ReleaseYearSelect -> add("cbo_wpm_pag_mng_sch_rls_yer", filter.state.toString())
-                        is Status -> add("rad_wpm_pag_mng_sch_sts", filter.state.toString())
-                        is TagSearchMode -> add("rad_wpm_pag_mng_sch_tag_mde", arrayOf("and", "or")[filter.state])
-                        is TagList -> filter.state.forEach { tag ->
-                            when (tag.state) {
-                                Filter.TriState.STATE_INCLUDE -> add("chk_wpm_pag_mng_sch_mng_tag_inc[]", tag.id.toString())
-                                Filter.TriState.STATE_EXCLUDE -> add("chk_wpm_pag_mng_sch_mng_tag_exc[]", tag.id.toString())
-                            }
-                        }
-                        is SortOrder -> sortOrder = filter.toUriPart()
-                        else -> {}
+        for (filter in filters) {
+            when (filter) {
+                is MangaNameSelect -> add("cbo_wpm_pag_mng_sch_nme", filter.state.toString())
+                is ArtistName -> add("txt_wpm_pag_mng_sch_ats", filter.state)
+                is ArtistNameSelect -> add("cbo_wpm_pag_mng_sch_ats", filter.state.toString())
+                is CharacterName -> add("txt_wpm_pag_mng_sch_chr", filter.state)
+                is CharacterNameSelect -> add("cbo_wpm_pag_mng_sch_chr", filter.state.toString())
+                is ReleaseYear -> add("txt_wpm_pag_mng_sch_rls_yer", filter.state)
+                is ReleaseYearSelect -> add("cbo_wpm_pag_mng_sch_rls_yer", filter.state.toString())
+                is Status -> add("rad_wpm_pag_mng_sch_sts", filter.state.toString())
+                is TagSearchMode -> add("rad_wpm_pag_mng_sch_tag_mde", arrayOf("and", "or")[filter.state])
+                is TagList -> filter.state.forEach { tag ->
+                    when (tag.state) {
+                        Filter.TriState.STATE_INCLUDE -> add("chk_wpm_pag_mng_sch_mng_tag_inc[]", tag.id.toString())
+                        Filter.TriState.STATE_EXCLUDE -> add("chk_wpm_pag_mng_sch_mng_tag_exc[]", tag.id.toString())
                     }
                 }
+                else -> {}
             }
-            Pair(POST(searchUrl, headers, form.build()), sortOrder)
-        } else {
-            Pair(GET(nextSearchPage, headers), sortOrder)
         }
     }
 
-    // If the user wants to search by a sort order other than alphabetical, we have to make another call
-    private fun parseSearch(response: Response, page: Int, sortOrder: String?): MangasPage {
-        val document = if (page == 1 && sortOrder != null) {
-            response.asJsoup().select("li.dropdown li:contains($sortOrder) a").first()!!.attr("abs:href")
-                .let { client.newCall(GET(it, headers)).execute().asJsoup() }
-        } else {
-            response.asJsoup()
-        }
-
-        val mangas = document.select(searchMangaSelector()).map { element ->
-            searchMangaFromElement(element)
-        }
-
-        val hasNextPage = document.select(searchMangaNextPageSelector()).firstOrNull()?.let {
+    private fun parseSearch(document: Document): MangasPage {
+        val mangas = document.select("div.book-grid-item").map { it.toSManga() }
+        val hasNextPage = document.selectFirst("a#js-linkNext")?.let {
             nextSearchPage = it.attr("abs:href")
             true
         } ?: false
-
         return MangasPage(mangas, hasNextPage)
     }
 
-    override fun searchMangaRequest(page: Int, query: String, filters: FilterList): Request = throw UnsupportedOperationException()
-
-    override fun searchMangaSelector() = popularMangaSelector()
-
-    override fun searchMangaFromElement(element: Element): SManga {
-        return popularMangaFromElement(element)
+    override suspend fun getMangaByUrl(url: HttpUrl): SManga? {
+        if (url.host != baseUrl.toHttpUrl().host) return null
+        val segment = url.pathSegments.firstOrNull()?.takeIf { it.isNotBlank() } ?: return null
+        if (segment in NON_MANGA_SEGMENTS) return null
+        return fetchById(segment)
     }
 
-    override fun searchMangaNextPageSelector() = popularMangaNextPageSelector()
+    private suspend fun fetchById(id: String): SManga {
+        val document = client.get("$baseUrl/$id/", Fetch.DOCUMENT).asJsoup()
+        return parseDetails(document, "/$id/")
+    }
 
-    override fun mangaDetailsParse(document: Document): SManga {
+    override suspend fun getMangaUpdate(
+        manga: SManga,
+        chapters: List<SChapter>,
+        fetchDetails: Boolean,
+        fetchChapters: Boolean,
+    ): SMangaUpdate {
+        val document = client.get("$baseUrl${manga.url}", Fetch.DOCUMENT).asJsoup()
+        return SMangaUpdate(
+            manga = parseDetails(document, manga.url),
+            chapters = parseChapters(document),
+        )
+    }
+
+    private fun parseDetails(document: Document, mangaUrl: String): SManga {
         val infoElement = document.select("ul.list-simple-mini").first()!!
-
-        val manga = SManga.create()
-        manga.author = infoElement.select("li:contains(Author) > a").text()
-        manga.artist = infoElement.select("li:contains(Artist) > a").text()
-        manga.genre = infoElement.select("li:contains(Category) > a, li:contains(Content) > a").joinToString(", ") { it.text() }
-        manga.description = buildDescription(infoElement)
-        manga.status = infoElement.select("li:contains(Status) > a").text().orEmpty().let { parseStatus(it) }
-        manga.thumbnail_url = document.select("a#js-linkNext img").attr("src")
-        manga.title = document.select("h3.block-title > a").first()!!.ownText().trim()
-        return manga
+        return SManga(
+            url = mangaUrl,
+            title = document.select("h3.block-title > a").first()!!.ownText().trim(),
+            thumbnailUrl = document.select("a#js-linkNext img").attr("src"),
+            author = infoElement.select("li:contains(Author) > a").text(),
+            artist = infoElement.select("li:contains(Artist) > a").text(),
+            genres = infoElement.select("li:contains(Category) > a, li:contains(Content) > a").map { it.text() },
+            description = buildDescription(infoElement),
+            status = parseStatus(infoElement.select("li:contains(Status) > a").text().orEmpty()),
+        )
     }
 
     private fun buildDescription(infoElement: Element): String {
@@ -198,70 +192,48 @@ class Hentai2Read : ParsedHttpSource() {
     }
 
     private fun parseStatus(status: String) = when {
-        status.contains("Ongoing") -> SManga.ONGOING
-        status.contains("Completed") -> SManga.COMPLETED
-        else -> SManga.UNKNOWN
+        status.contains("Ongoing") -> SManga.Status.ONGOING
+        status.contains("Completed") -> SManga.Status.COMPLETED
+        else -> SManga.Status.UNKNOWN
     }
 
-    override fun chapterListSelector() = "ul.nav-chapters > li > div.media > a"
-
-    override fun chapterFromElement(element: Element): SChapter {
-        return SChapter.create().apply {
-            setUrlWithoutDomain(element.attr("href"))
-            val time = element.select("div > small").text().substringAfter("about").substringBefore("ago")
-            name = element.ownText().trim()
-            if (time != "") {
-                date_upload = parseChapterDate(time)
-            }
-        }
+    private fun parseChapters(document: Document): List<SChapter> = document.select("ul.nav-chapters > li > div.media > a").map { element ->
+        val time = element.select("div > small").text().substringAfter("about").substringBefore("ago")
+        SChapter(
+            url = getUrlWithoutDomain(element.attr("href")),
+            name = element.ownText().trim(),
+            dateUpload = if (time != "") parseChapterDate(time) else 0,
+        )
     }
 
     private fun parseChapterDate(date: String): Long {
-        val value = date.replace(Regex("[^\\d]"), "").toInt()
-
-        return when {
-            "second" in date -> Calendar.getInstance().apply {
-                add(Calendar.SECOND, -value)
-            }.timeInMillis
-            "minute" in date -> Calendar.getInstance().apply {
-                add(Calendar.MINUTE, -value)
-            }.timeInMillis
-            "hour" in date -> Calendar.getInstance().apply {
-                add(Calendar.HOUR_OF_DAY, -value)
-            }.timeInMillis
-            "day" in date -> Calendar.getInstance().apply {
-                add(Calendar.DATE, -value)
-            }.timeInMillis
-            "week" in date -> Calendar.getInstance().apply {
-                add(Calendar.DATE, -value * 7)
-            }.timeInMillis
-            "month" in date -> Calendar.getInstance().apply {
-                add(Calendar.MONTH, -value)
-            }.timeInMillis
-            "year" in date -> Calendar.getInstance().apply {
-                add(Calendar.YEAR, -value)
-            }.timeInMillis
-            else -> {
-                return 0
-            }
+        val value = date.filter(Char::isDigit).toIntOrNull() ?: return 0
+        val now = ZonedDateTime.now()
+        val result = when {
+            "second" in date -> now.minusSeconds(value.toLong())
+            "minute" in date -> now.minusMinutes(value.toLong())
+            "hour" in date -> now.minusHours(value.toLong())
+            "day" in date -> now.minusDays(value.toLong())
+            "week" in date -> now.minusWeeks(value.toLong())
+            "month" in date -> now.minusMonths(value.toLong())
+            "year" in date -> now.minusYears(value.toLong())
+            else -> return 0
         }
+        return result.toInstant().toEpochMilli()
     }
 
-    override fun pageListParse(response: Response): List<Page> {
+    override suspend fun getPageList(chapter: SChapter): List<Page> {
+        val body = client.get("$baseUrl${chapter.url}", Fetch.DOCUMENT).use { it.body.string() }
         val pages = mutableListOf<Page>()
-        val m = pagesUrlPattern.matcher(response.body.string())
-        var i = 0
-        while (m.find()) {
-            m.group(1)?.split(",")?.forEach {
-                pages.add(Page(i++, "", imageBaseUrl + it.trim('"').replace("""\/""", "/")))
+        val matcher = PAGES_URL_PATTERN.matcher(body)
+        var index = 0
+        while (matcher.find()) {
+            matcher.group(1)?.split(",")?.forEach {
+                pages.add(Page(index++, imageUrl = IMAGE_BASE_URL + it.trim('"').replace("""\/""", "/")))
             }
         }
         return pages
     }
-
-    override fun pageListParse(document: Document): List<Page> = throw UnsupportedOperationException()
-
-    override fun imageUrlParse(document: Document) = throw UnsupportedOperationException()
 
     private class MangaNameSelect : Filter.Select<String>("Manga Name", arrayOf("Contains", "Starts With", "Ends With"))
     private class ArtistName : Filter.Text("Artist")
@@ -275,12 +247,13 @@ class Hentai2Read : ParsedHttpSource() {
     private class Tag(name: String, val id: Int) : Filter.TriState(name)
     private class TagList(title: String, tags: List<Tag>) : Filter.Group<Tag>(title, tags)
     private class SortOrder(values: Array<Pair<String, String?>>) : UriPartFilter("Order", values)
-    private open class UriPartFilter(displayName: String, val vals: Array<Pair<String, String?>>) :
-        Filter.Select<String>(displayName, vals.map { it.first }.toTypedArray()) {
+    private open class UriPartFilter(displayName: String, val vals: Array<Pair<String, String?>>) : Filter.Select<String>(displayName, vals.map { it.first }.toTypedArray()) {
         fun toUriPart() = vals[state].second
     }
 
-    override fun getFilterList() = FilterList(
+    override fun getFilterList(data: JsonElement?): FilterList = buildFilterList()
+
+    private fun buildFilterList() = FilterList(
         SortOrder(getSortOrder()),
         MangaNameSelect(),
         Filter.Separator(),
@@ -309,6 +282,26 @@ class Hentai2Read : ParsedHttpSource() {
         Pair("Most Popular", "most popular"),
         Pair("Last Updated", "last updated"),
     )
+
+    companion object {
+        const val IMAGE_BASE_URL = "https://static.hentaicdn.com/hentai"
+
+        const val PREFIX_ID_SEARCH = "id:"
+
+        val PAGES_URL_PATTERN by lazy {
+            Pattern.compile("""'images' : \[\"(.*?)[,]?\"\]""")
+        }
+
+        private val NON_MANGA_SEGMENTS = setOf(
+            "hentai-list",
+            "hentai-search",
+            "search",
+            "login",
+            "register",
+            "user",
+            "news",
+        )
+    }
 
     // Categories : 27
     // $("div#tab-category > div:has(a.block)").map((i, el) => `Tag("${$(el).select("a").first().text().trim()}", ${$(el).find("input").first().attr("value")})`).get().sort().join(",\n")
@@ -1089,7 +1082,7 @@ class Hentai2Read : ParsedHttpSource() {
         Tag("Girl Friend Beta", 2254),
         Tag("Girls Frontline", 2362),
         Tag("Girls and Panzer", 1798),
-        Tag("Girl’s High", 1998),
+        Tag("Girl's High", 1998),
         Tag("Go! Princess PreCure", 2054),
         Tag("Go-Toubun no Hanayome", 2470),
         Tag("Goblin Slayer", 2452),
@@ -1135,7 +1128,7 @@ class Hentai2Read : ParsedHttpSource() {
         Tag("He is My Master", 1280),
         Tag("Healin' Good Precure", 2573),
         Tag("Heart Catch Izumi-chan", 2707),
-        Tag("Heartcatch​ Precure​!", 1791),
+        Tag("Heartcatch Precure!", 1791),
         Tag("Heartful Maman", 2531),
         Tag("Heavy Object", 2457),
         Tag("Hellsing", 2248),

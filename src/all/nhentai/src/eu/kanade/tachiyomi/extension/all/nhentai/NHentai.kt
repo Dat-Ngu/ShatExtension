@@ -3,19 +3,26 @@ package eu.kanade.tachiyomi.extension.all.nhentai
 import android.content.SharedPreferences
 import androidx.preference.ListPreference
 import androidx.preference.PreferenceScreen
-import eu.kanade.tachiyomi.network.GET
-import eu.kanade.tachiyomi.network.asObservableSuccess
 import eu.kanade.tachiyomi.source.ConfigurableSource
 import eu.kanade.tachiyomi.source.model.Filter
 import eu.kanade.tachiyomi.source.model.FilterList
-import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.UpdateStrategy
-import eu.kanade.tachiyomi.util.asJsoup
+import keiyoushi.annotation.Source
+import keiyoushi.network.Fetch
+import keiyoushi.network.get
 import keiyoushi.network.rateLimit
+import keiyoushi.source.KeiSource
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.SMangaUpdate
+import keiyoushi.source.model.UpdateStrategy
+import keiyoushi.source.model.getUrlWithoutDomain
+import keiyoushi.utils.asJsoup
 import keiyoushi.utils.getPreferencesLazy
+import keiyoushi.utils.tryParseDateTime
+import kotlinx.serialization.json.JsonElement
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
@@ -25,46 +32,38 @@ import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
-import rx.Observable
 import java.io.IOException
-import java.text.SimpleDateFormat
+import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
 import java.util.Locale
-import java.util.TimeZone
 
-open class NHentai(
-    override val lang: String,
-    private val nhLang: String,
-) : ConfigurableSource, ParsedHttpSource() {
+@Source
+abstract class NHentai :
+    KeiSource(),
+    ConfigurableSource {
 
-    final override val baseUrl = "https://nhentai.net"
-
-    override val id by lazy { if (lang == "all") 7309872737163460316 else super.id }
-
-    override val name = "NHentai"
-
-    override val supportsLatest = true
+    private val nhLang = when (lang) {
+        "en" -> "english"
+        "ja" -> "japanese"
+        "zh" -> "chinese"
+        else -> ""
+    }
 
     private val preferences: SharedPreferences by getPreferencesLazy()
 
-    override val client: OkHttpClient by lazy {
-        network.client.newBuilder()
-            // nhentai resets HTTP/2 image streams ("stream was reset: PROTOCOL_ERROR") — pin HTTP/1.1.
-            .protocols(listOf(Protocol.HTTP_1_1))
-            // Retry transient failures (429s, dropped image-CDN connections). forcedServer pins
-            // images to one mirror per the "Image server" preference (default Server 1).
-            .addInterceptor(RetryInterceptor(forcedServer = { imageServer }))
-            .rateLimit(3)
-            .build()
-    }
+    /**
+     * Pins HTTP/1.1 because nhentai resets HTTP/2 image streams, and installs the retry interceptor
+     * that honours the image-server preference and rotates mirrors on failure.
+     */
+    override fun OkHttpClient.Builder.configureClient(): OkHttpClient.Builder = protocols(listOf(Protocol.HTTP_1_1))
+        .addInterceptor(RetryInterceptor(forcedServer = { imageServer }))
+        .rateLimit(3)
 
     private var displayFullTitle: Boolean = when (preferences.getString(TITLE_PREF, "full")) {
         "full" -> true
         else -> false
     }
 
-    // "auto" = use the per-page server nhentai assigns; "1".."4" = force that image server.
-    // nhentai mirrors every page across i1–i4, so forcing the one your network can reach
-    // (e.g. some networks/VPNs only reach i1) fixes "connection reset" on the others.
     private val imageServer: String
         get() = preferences.getString(SERVER_PREF, "1") ?: "1"
 
@@ -94,81 +93,94 @@ open class NHentai(
             title = "Image server"
             entries = arrayOf("Auto (load-balanced)", "Server 1", "Server 2", "Server 3", "Server 4")
             entryValues = arrayOf("auto", "1", "2", "3", "4")
-            summary = "Force a specific nhentai image server (i1–i4). Use this if your network/VPN " +
-                "can only reach some servers — every page is mirrored on all of them, and the app " +
+            summary = "Force a specific nhentai image server (i1-i4). Use this if your network/VPN " +
+                "can only reach some servers; every page is mirrored on all of them, and the app " +
                 "still auto-falls-back to the others on failure. Current: %s"
             setDefaultValue("1")
         }.also(screen::addPreference)
     }
 
-    override fun latestUpdatesRequest(page: Int) = GET(if (nhLang.isBlank()) "$baseUrl/?page=$page" else "$baseUrl/language/$nhLang/?page=$page", headers)
+    override val supportsLatest = true
 
-    override fun latestUpdatesSelector() = "#content .container:not(.index-popular) .gallery"
+    override suspend fun getLatestMangaList(page: Int): MangasPage {
+        val url = if (nhLang.isBlank()) "$baseUrl/?page=$page" else "$baseUrl/language/$nhLang/?page=$page"
+        return parseMangaList(client.get(url, Fetch.DOCUMENT).asJsoup())
+    }
 
-    override fun latestUpdatesFromElement(element: Element) = SManga.create().apply {
-        setUrlWithoutDomain(element.select("a").attr("href"))
-        title = element.select("a > div").text().replace("\"", "").let {
+    override suspend fun getPopularMangaList(page: Int): MangasPage {
+        val url = if (nhLang.isBlank()) {
+            "$baseUrl/search/?q=\"\"&sort=popular&page=$page"
+        } else {
+            "$baseUrl/language/$nhLang/popular?page=$page"
+        }
+        return parseMangaList(client.get(url, Fetch.DOCUMENT).asJsoup())
+    }
+
+    private fun parseMangaList(document: Document): MangasPage = MangasPage(
+        mangas = document.select("#content .container:not(.index-popular) .gallery").map { it.toSManga() },
+        hasNextPage = document.selectFirst("#content > section.pagination > a.next") != null,
+    )
+
+    private fun Element.toSManga(): SManga = SManga(
+        url = getUrlWithoutDomain(select("a").attr("href")),
+        title = select("a > div").text().replace("\"", "").let {
             if (displayFullTitle) it.trim() else it.shortenTitle()
-        }
-        thumbnail_url = element.selectFirst(".cover img")!!.let { img ->
+        },
+        thumbnailUrl = selectFirst(".cover img")!!.let { img ->
             if (img.hasAttr("data-src")) img.attr("abs:data-src") else img.attr("abs:src")
+        },
+    )
+
+    override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
+        val id = when {
+            query.startsWith(PREFIX_ID_SEARCH) -> query.removePrefix(PREFIX_ID_SEARCH)
+            query.toIntOrNull() != null -> query
+            else -> null
         }
+        if (id != null) {
+            val document = client.get("$baseUrl/g/$id/", Fetch.DOCUMENT).asJsoup()
+            return MangasPage(listOf(parseDetails(document, "/g/$id/")), false)
+        }
+
+        val url = searchUrl(page, query, filters)
+        val document = client.get(url, Fetch.DOCUMENT).asJsoup()
+        if (url.toString().contains("/login/") && document.select(".fa-sign-in").isNotEmpty()) {
+            throw Exception("Log in via WebView to view favorites")
+        }
+        return parseMangaList(document)
     }
 
-    override fun latestUpdatesNextPageSelector() = "#content > section.pagination > a.next"
-
-    override fun popularMangaRequest(page: Int) = GET(if (nhLang.isBlank()) "$baseUrl/search/?q=\"\"&sort=popular&page=$page" else "$baseUrl/language/$nhLang/popular?page=$page", headers)
-
-    override fun popularMangaFromElement(element: Element) = latestUpdatesFromElement(element)
-
-    override fun popularMangaSelector() = latestUpdatesSelector()
-
-    override fun popularMangaNextPageSelector() = latestUpdatesNextPageSelector()
-
-    override fun fetchSearchManga(page: Int, query: String, filters: FilterList): Observable<MangasPage> {
-        return when {
-            query.startsWith(PREFIX_ID_SEARCH) -> {
-                val id = query.removePrefix(PREFIX_ID_SEARCH)
-                client.newCall(searchMangaByIdRequest(id))
-                    .asObservableSuccess()
-                    .map { response -> searchMangaByIdParse(response, id) }
-            }
-            query.toIntOrNull() != null -> {
-                client.newCall(searchMangaByIdRequest(query))
-                    .asObservableSuccess()
-                    .map { response -> searchMangaByIdParse(response, query) }
-            }
-            else -> super.fetchSearchManga(page, query, filters)
-        }
-    }
-
-    override fun searchMangaRequest(page: Int, query: String, filters: FilterList): Request {
-        val filterList = if (filters.isEmpty()) getFilterList() else filters
+    private fun searchUrl(page: Int, query: String, filters: FilterList): HttpUrl {
+        val filterList = if (filters.isEmpty()) buildFilterList() else filters
         val nhLangSearch = if (nhLang.isBlank()) "" else "language:$nhLang "
         val advQuery = combineQuery(filterList)
         val favoriteFilter = filterList.findInstance<FavoriteFilter>()
-        val offsetPage =
-            filterList.findInstance<OffsetPageFilter>()?.state?.toIntOrNull()?.plus(page) ?: page
+        val offsetPage = filterList.findInstance<OffsetPageFilter>()?.state?.toIntOrNull()?.plus(page) ?: page
 
-        if (favoriteFilter?.state == true) {
-            val url = "$baseUrl/favorites/".toHttpUrl().newBuilder()
+        return if (favoriteFilter?.state == true) {
+            "$baseUrl/favorites/".toHttpUrl().newBuilder()
                 .addQueryParameter("q", "$query $advQuery")
                 .addQueryParameter("page", offsetPage.toString())
-
-            return GET(url.build(), headers)
+                .build()
         } else {
-            val url = "$baseUrl/search/".toHttpUrl().newBuilder()
-                // Blank query (Multi + sort by popular month/week/day) shows a 404 page
-                // Searching for `""` is a hacky way to return everything without any filtering
+            "$baseUrl/search/".toHttpUrl().newBuilder()
                 .addQueryParameter("q", "$query $nhLangSearch$advQuery".ifBlank { "\"\"" })
                 .addQueryParameter("page", offsetPage.toString())
-
-            filterList.findInstance<SortFilter>()?.let { f ->
-                url.addQueryParameter("sort", f.toUriPart())
-            }
-
-            return GET(url.build(), headers)
+                .apply {
+                    filterList.findInstance<SortFilter>()?.let { filter ->
+                        addQueryParameter("sort", filter.toUriPart())
+                    }
+                }
+                .build()
         }
+    }
+
+    override suspend fun getMangaByUrl(url: HttpUrl): SManga? {
+        if (url.host != baseUrl.toHttpUrl().host) return null
+        if (url.pathSegments.firstOrNull() != "g") return null
+        val id = url.pathSegments.getOrNull(1)?.takeIf { it.isNotBlank() } ?: return null
+        val document = client.get("$baseUrl/g/$id/", Fetch.DOCUMENT).asJsoup()
+        return parseDetails(document, "/g/$id/")
     }
 
     private fun combineQuery(filters: FilterList): String = buildString {
@@ -188,45 +200,12 @@ open class NHentai(
         }
     }
 
-    private fun searchMangaByIdRequest(id: String) = GET("$baseUrl/g/$id/", headers)
+    private fun Document.tagsByType(): Map<String, List<String>> = select("#tags .tag").groupBy(
+        { it.attr("href").trim('/').substringBefore('/') },
+        { it.selectFirst(".name")?.text().orEmpty().trim() },
+    ).mapValues { entry -> entry.value.filter { it.isNotBlank() } }
 
-    private fun searchMangaByIdParse(response: Response, id: String): MangasPage {
-        val details = mangaDetailsParse(response.asJsoup())
-        details.url = "/g/$id/"
-        return MangasPage(listOf(details), false)
-    }
-
-    override fun searchMangaParse(response: Response): MangasPage {
-        if (response.request.url.toString().contains("/login/")) {
-            val document = response.asJsoup()
-            if (document.select(".fa-sign-in").isNotEmpty()) {
-                throw Exception("Log in via WebView to view favorites")
-            }
-        }
-
-        return super.searchMangaParse(response)
-    }
-
-    override fun searchMangaFromElement(element: Element) = latestUpdatesFromElement(element)
-
-    override fun searchMangaSelector() = latestUpdatesSelector()
-
-    override fun searchMangaNextPageSelector() = latestUpdatesNextPageSelector()
-
-    // ===================== Gallery (scraped from /g/{id}/ HTML) =====================
-    // nhentai removed the inline `window._gallery = JSON.parse(...)` blob from /g/ pages,
-    // and its /api/gallery/{id} endpoint is Cloudflare-blocked harder than the page itself.
-    // So we scrape the rendered gallery DOM — the only endpoint confirmed reachable — and
-    // derive each page's image URL straight from its thumbnail. Tags are typed by their
-    // href (/artist/, /group/, /tag/, …) which is far more stable than the English labels.
-
-    private fun Document.tagsByType(): Map<String, List<String>> =
-        select("#tags .tag").groupBy(
-            { it.attr("href").trim('/').substringBefore('/') },
-            { it.selectFirst(".name")?.text().orEmpty().trim() },
-        ).mapValues { entry -> entry.value.filter { it.isNotBlank() } }
-
-    override fun mangaDetailsParse(document: Document): SManga {
+    private fun parseDetails(document: Document, mangaUrl: String): SManga {
         if (document.selectFirst("#info") == null) document.assertGalleryLoaded()
 
         val tags = document.tagsByType()
@@ -241,16 +220,17 @@ open class NHentai(
             ?.let { Regex("""[\d,]+""").find(it)?.value?.replace(",", "") }
             .orEmpty()
 
-        return SManga.create().apply {
+        return SManga(
+            url = mangaUrl,
             title = if (displayFullTitle) {
                 englishTitle.ifBlank { japaneseTitle }
             } else {
                 prettyTitle.shortenTitle()
-            }
-            thumbnail_url = document.selectFirst("#cover img")?.imageAttr()
-            status = SManga.COMPLETED
-            artist = artists.joinToString(", ")
-            author = groups.joinToString(", ").ifBlank { artists.joinToString(", ") }
+            },
+            thumbnailUrl = document.selectFirst("#cover img")?.imageAttr(),
+            status = SManga.Status.COMPLETED,
+            artist = artists.joinToString(", "),
+            author = groups.joinToString(", ").ifBlank { artists.joinToString(", ") },
             description = buildString {
                 append("Full English and Japanese titles:\n")
                 append(englishTitle.ifBlank { japaneseTitle }).append("\n")
@@ -263,63 +243,68 @@ open class NHentai(
                     ?.let { append("Parodies: ").append(it.joinToString(", ")).append("\n") }
                 tags["character"]?.takeIf { it.isNotEmpty() }
                     ?.let { append("Characters: ").append(it.joinToString(", ")).append("\n") }
-            }
-            genre = tags["tag"].orEmpty().joinToString(", ")
-            update_strategy = UpdateStrategy.ONLY_FETCH_ONCE
-        }
-    }
-
-    override fun chapterListRequest(manga: SManga): Request = GET("$baseUrl${manga.url}", headers)
-
-    override fun chapterListParse(response: Response): List<SChapter> {
-        val document = response.asJsoup()
-        if (document.selectFirst("#info") == null) document.assertGalleryLoaded()
-        return listOf(
-            SChapter.create().apply {
-                name = "Chapter"
-                scanlator = document.tagsByType()["group"].orEmpty().joinToString(", ").ifBlank { null }
-                date_upload = document.selectFirst("time[datetime]")?.attr("datetime").parseUploadDate()
-                setUrlWithoutDomain(response.request.url.encodedPath)
             },
+            genres = tags["tag"].orEmpty(),
+            updateStrategy = UpdateStrategy.ONLY_FETCH_ONCE,
         )
     }
 
-    override fun pageListParse(document: Document): List<Page> {
+    override suspend fun getMangaUpdate(
+        manga: SManga,
+        chapters: List<SChapter>,
+        fetchDetails: Boolean,
+        fetchChapters: Boolean,
+    ): SMangaUpdate {
+        val galleryUrl = "$baseUrl${manga.url}".toHttpUrl()
+        val document = client.get(galleryUrl, Fetch.DOCUMENT).asJsoup()
+        if (document.selectFirst("#info") == null) document.assertGalleryLoaded()
+        return SMangaUpdate(
+            manga = parseDetails(document, manga.url),
+            chapters = listOf(parseChapter(document, galleryUrl.encodedPath)),
+        )
+    }
+
+    private fun parseChapter(document: Document, chapterUrl: String): SChapter {
+        val scanlator = document.tagsByType()["group"].orEmpty().joinToString(", ").ifBlank { null }
+        return SChapter(
+            url = chapterUrl,
+            name = "Chapter",
+            scanlators = listOfNotNull(scanlator),
+            dateUpload = document.selectFirst("time[datetime]")?.attr("datetime").parseUploadDate(),
+        )
+    }
+
+    override suspend fun getPageList(chapter: SChapter): List<Page> {
+        val document = client.get("$baseUrl${chapter.url}", Fetch.DOCUMENT).asJsoup()
+        if (document.selectFirst("#info") == null) document.assertGalleryLoaded()
         val thumbnails = document.select("#thumbnail-container .thumb-container img")
         if (thumbnails.isEmpty()) document.assertGalleryLoaded()
         val server = imageServer
         return thumbnails.mapIndexed { i, img ->
-            // Thumbnail: https://t3.nhentai.net/galleries/{media_id}/{n}t.webp
-            // Image:     https://i3.nhentai.net/galleries/{media_id}/{n}.webp
-            // nhentai sometimes serves a DOUBLED extension (…/{n}t.webp.webp); the trailing
-            // `(?:\.\w+)*` collapses it so we still produce a clean …/{n}.webp full-image URL
-            // (a malformed `{n}t.webp.webp` URL gets connection-reset by the image server).
             var imageUrl = img.imageAttr()
                 .replaceFirst(Regex("""//t(\d*)\.nhentai\.net"""), "//i$1.nhentai.net")
                 .replaceFirst(Regex("""/(\d+)t\.(\w+)(?:\.\w+)*(?:\?.*)?$"""), "/$1.$2")
             if (server != "auto") {
-                // Pin to the chosen mirror; RetryInterceptor still rotates if it ever fails.
                 imageUrl = imageUrl.replaceFirst(Regex("""//i\d*\.nhentai\.net"""), "//i$server.nhentai.net")
             }
             Page(i, imageUrl = imageUrl)
         }
     }
 
-    private fun Element.imageAttr(): String =
-        if (hasAttr("data-src")) attr("abs:data-src") else attr("abs:src")
+    private fun Element.imageAttr(): String = if (hasAttr("data-src")) attr("abs:data-src") else attr("abs:src")
 
     private fun String?.parseUploadDate(): Long {
         if (this.isNullOrBlank()) return 0L
-        return try {
-            SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.US).apply {
-                timeZone = TimeZone.getTimeZone("UTC")
-            }.parse(substringBefore(".").substringBefore("+").trim())?.time ?: 0L
-        } catch (_: Exception) {
-            0L
-        }
+        return UPLOAD_DATE_FORMAT.tryParseDateTime(
+            substringBefore(".").substringBefore("+").trim(),
+            ZoneOffset.UTC,
+        )
     }
 
-    // Distinguish a Cloudflare block from a genuine page-format change, for a clear error.
+    /**
+     * Distinguishes a Cloudflare block from a genuine page-format change so the error tells the user
+     * which one happened.
+     */
     private fun Document.assertGalleryLoaded(): Nothing {
         val pageTitle = title()
         val looksCloudflare = listOf("just a moment", "attention required", "cloudflare", "blocked")
@@ -329,17 +314,14 @@ open class NHentai(
             if (looksCloudflare) {
                 "Cloudflare is still blocking the app's request. Open this source in WebView to solve it, then retry."
             } else {
-                "nhentai gallery data not found — the page format may have changed. Page title: \"$pageTitle\""
+                "nhentai gallery data not found - the page format may have changed. Page title: \"$pageTitle\""
             },
         )
     }
 
-    // ParsedHttpSource hooks unused by this source
-    override fun chapterFromElement(element: Element) = throw UnsupportedOperationException()
-    override fun chapterListSelector() = throw UnsupportedOperationException()
-    override fun imageUrlParse(document: Document) = throw UnsupportedOperationException()
+    override fun getFilterList(data: JsonElement?): FilterList = buildFilterList()
 
-    override fun getFilterList(): FilterList = FilterList(
+    private fun buildFilterList(): FilterList = FilterList(
         Filter.Header("Separate tags with commas (,)"),
         Filter.Header("Prepend with dash (-) to exclude"),
         TagFilter(),
@@ -375,31 +357,32 @@ open class NHentai(
 
     private class FavoriteFilter : Filter.CheckBox("Show favorites only", false)
 
-    private class SortFilter : UriPartFilter(
-        "Sort By",
-        arrayOf(
-            Pair("Popular: All Time", "popular"),
-            Pair("Popular: Month", "popular-month"),
-            Pair("Popular: Week", "popular-week"),
-            Pair("Popular: Today", "popular-today"),
-            Pair("Recent", "date"),
-        ),
-    )
+    private class SortFilter :
+        UriPartFilter(
+            "Sort By",
+            arrayOf(
+                Pair("Popular: All Time", "popular"),
+                Pair("Popular: Month", "popular-month"),
+                Pair("Popular: Week", "popular-week"),
+                Pair("Popular: Today", "popular-today"),
+                Pair("Recent", "date"),
+            ),
+        )
 
-    private open class UriPartFilter(displayName: String, val vals: Array<Pair<String, String>>) :
-        Filter.Select<String>(displayName, vals.map { it.first }.toTypedArray()) {
+    private open class UriPartFilter(displayName: String, val vals: Array<Pair<String, String>>) : Filter.Select<String>(displayName, vals.map { it.first }.toTypedArray()) {
         fun toUriPart() = vals[state].second
     }
 
     private inline fun <reified T> Iterable<*>.findInstance() = find { it is T } as? T
 
-    // Retries transient failures on idempotent GETs.
-    //  • Non-image requests: retry 429 (honouring Retry-After) and connection drops.
-    //  • Image/thumbnail requests (i{n}/t{n}.nhentai.net): nhentai mirrors images across servers
-    //    1–4, but some are unreachable/flaky from certain networks (e.g. VPN exits). On any
-    //    failure we re-fetch the SAME path from another server, preferring whichever last worked,
-    //    and fully buffer the body so a mid-stream "unexpected end of stream" also rotates rather
-    //    than surfacing as a dead reader panel.
+    /**
+     * Retries transient failures on idempotent GETs and pins or rotates nhentai image mirrors.
+     *
+     * Non-image requests retry 429 (honouring Retry-After) and connection drops. Image and thumbnail
+     * requests are rewritten to the chosen mirror, or rotated across i1-i4 when on auto, preferring
+     * the last working mirror. Image bodies are buffered so a mid-stream "unexpected end of stream"
+     * also rotates instead of leaving a dead reader panel.
+     */
     private class RetryInterceptor(
         private val forcedServer: () -> String,
         private val maxRetries: Int = 3,
@@ -420,9 +403,6 @@ open class NHentai(
             prefix: String,
             originalServer: String,
         ): Response {
-            // Hard-pinned to one mirror: rewrite the host to it (correcting even a stale cached
-            // URL that points at another server) and retry ONLY that host — never fall back to
-            // servers the user's network can't reach.
             val forced = forcedServer()
             if (forced != "auto") {
                 val pinnedReq = request.newBuilder()
@@ -440,7 +420,7 @@ open class NHentai(
                             continue
                         }
                         if (!response.isSuccessful) return response
-                        val body = response.body ?: return response
+                        val body = response.body
                         val contentType = body.contentType()
                         val bytes = body.bytes()
                         return response.newBuilder()
@@ -472,9 +452,9 @@ open class NHentai(
                         if (response.code == 429) sleepQuietly(1500L)
                         continue
                     }
-                    val body = response.body ?: return response
+                    val body = response.body
                     val contentType = body.contentType()
-                    val bytes = body.bytes() // throws on a mid-stream cutoff → rotates to next server
+                    val bytes = body.bytes()
                     preferredServer = server
                     lastResponse?.close()
                     return response.newBuilder()
@@ -522,8 +502,6 @@ open class NHentai(
             private val IMAGE_HOST = Regex("""([it])(\d*)\.nhentai\.net""")
             private val SERVERS = listOf("1", "2", "3", "4")
 
-            // Remembers the last image server that worked, so after the first success we hit it
-            // first instead of re-failing the user's unreachable servers on every page.
             @Volatile
             private var preferredServer: String? = null
         }
@@ -533,5 +511,7 @@ open class NHentai(
         const val PREFIX_ID_SEARCH = "id:"
         private const val TITLE_PREF = "Display manga title as:"
         private const val SERVER_PREF = "image_server"
+
+        private val UPLOAD_DATE_FORMAT = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss", Locale.US)
     }
 }
